@@ -9,7 +9,7 @@
 	<property name="coverageMinimumBranchRatio" value="0" />
 
 	<!-- Dependency versions -->
-	<property name="csv.version" value="26.1.16" />
+	<property name="csv.version" value="26.2.0" />
 	<property name="json.version" value="26.2.20" />
 	<property name="network.version" value="26.0.45" />
 	<property name="proxyautoconfig.version" value="26.1.7" />
