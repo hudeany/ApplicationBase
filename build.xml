@@ -15,7 +15,7 @@
 	<property name="proxyautoconfig.version" value="26.1.7" />
 	<property name="soderer-console.version" value="26.0.19" />
 	<property name="soderer-swing.version" value="26.0.59" />
-	<property name="soderer-utilities.version" value="26.3.10" />
+	<property name="soderer-utilities.version" value="26.3.11" />
 	
 	<!-- Maven POM dependencies: "groupId:artifactId:version[:optional]" -->
 	<property name="mavenDependency.csv" value="de.soderer:csv:${csv.version}" />
