@@ -46,7 +46,6 @@ import de.soderer.json.JsonArray;
 import de.soderer.json.JsonNode;
 import de.soderer.json.JsonObject;
 import de.soderer.json.JsonReader;
-import de.soderer.network.HttpUtilities;
 import de.soderer.network.NetworkUtilities;
 import de.soderer.pac.utilities.ProxyConfiguration;
 import de.soderer.utilities.Credentials;
@@ -72,9 +71,11 @@ import de.soderer.utilities.xml.XmlUtilities;
  * &nbsp;&nbsp;&lt;bitmode&gt; : replaced by "32" or "64"<br>
  * &nbsp;&nbsp;&lt;time_seconds&gt; : current timestamp in seconds (used by sourceforge.net)
  * <p>
- * The download location of the update file may additionally include:<br>
- * &nbsp;&nbsp;&lt;username&gt; : given username or interactive username dialog<br>
- * &nbsp;&nbsp;&lt;password&gt; : given password or interactive password dialog
+ * Credentials are never sent as part of the download URL, because URLs end up in server logs, proxy logs and
+ * browser histories. The update file is first requested without credentials. Only if the server answers with
+ * HTTP 401 (Unauthorized), the given credentials (or the credentials entered by the user) are sent in the body
+ * of a POST request ("username" and "password", form url encoded). Query parameters "username" and "password"
+ * of the download location (e.g. the former placeholders "&lt;username&gt;" and "&lt;password&gt;") are removed.
  * <p>
  * Supported version index locations are the JSON or XML index on soderer.de, the "latest release" API of
  * GitHub ("api.github.com"), any other http(s) URL providing the JSON index format, and local "file://" JSON
@@ -133,8 +134,8 @@ public class ApplicationUpdateUtilities {
 	 * @param applicationName name of the application in the version index
 	 * @param applicationVersion currently running version
 	 * @param trustedCaCertificateFileNames comma separated class path resources of the CA certificates, which the update jar's signature must be trusted by
-	 * @param username username for "&lt;username&gt;" in the download URL, may be null
-	 * @param password password for "&lt;password&gt;" in the download URL, may be null
+	 * @param username username sent if the download server requires authentication (HTTP 401), may be null
+	 * @param password password sent if the download server requires authentication (HTTP 401), may be null
 	 * @param appParameters parameters for restarting the application after the update, may be null
 	 * @param restartAfterUpdate true to restart the application after the update
 	 * @param allowUnsafeUpdates true to allow updates without signature check (only via https or local files), if no trusted CA certificates are given
@@ -503,8 +504,8 @@ public class ApplicationUpdateUtilities {
 	 * @param updateFileLocation location of the update jar file (http(s) URL, "file://" URL or file path)
 	 * @param proxyConfiguration proxy to use for http requests, may be null for a direct connection
 	 * @param trustedCaCertificateFileNames comma separated class path resources of the CA certificates, which the update jar's signature must be trusted by
-	 * @param username username for "&lt;username&gt;" in the download URL, may be null
-	 * @param password password for "&lt;password&gt;" in the download URL, may be null
+	 * @param username username sent if the download server requires authentication (HTTP 401), may be null
+	 * @param password password sent if the download server requires authentication (HTTP 401), may be null
 	 * @param jvmParameters JVM parameters for restarting the application, may be null
 	 * @param appParameters application parameters for restarting the application, may be null
 	 * @param restartAfterUpdate true to restart the application after the update
@@ -744,88 +745,56 @@ public class ApplicationUpdateUtilities {
 	private static boolean getNewApplicationVersionFile(final ApplicationUpdateParent updateParent, final String username, final char[] password, final String updateFileLocation, final ProxyConfiguration proxyConfiguration, final File downloadTempFile) throws Exception {
 		final String updateFileLocationLowerCase = updateFileLocation.toLowerCase(Locale.ROOT);
 		if (updateFileLocationLowerCase.startsWith("http://") || updateFileLocationLowerCase.startsWith("https://")) {
-			// Download file
-			boolean retryDownload = true;
-			boolean firstRequest = true;
-			while (retryDownload) {
-				String downloadUrlWithCredentials = updateFileLocation;
+			final String downloadUrl = removeCredentialParameters(updateFileLocation);
 
-				// Only use preconfigured credentials in first try only
-				if (firstRequest) {
-					if (username != null) {
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<username>", HttpUtilities.urlEncode(username, StandardCharsets.UTF_8));
-					}
-					if (password != null) {
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<password>", HttpUtilities.urlEncode(new String(password), StandardCharsets.UTF_8));
-					}
-				}
-
-				if (downloadUrlWithCredentials.contains("<username>") && downloadUrlWithCredentials.contains("<password>")) {
-					final Credentials credentials = updateParent.acquireCredentials(LangResources.get("enterDownloadCredentials"), true, true, firstRequest);
-					if (credentials == null) {
-						updateParent.showUpdateError(LangResources.get("canceledByUser"));
-						return false;
-					} else if (StringUtilities.isEmpty(credentials.getUsername()) || StringUtilities.isEmpty(credentials.getPassword())) {
-						updateParent.showUpdateError(LangResources.get("usernameAndPasswordRequired"));
-						return false;
-					} else {
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<username>", HttpUtilities.urlEncode(credentials.getUsername(), StandardCharsets.UTF_8));
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<password>", HttpUtilities.urlEncode(new String(credentials.getPassword()), StandardCharsets.UTF_8));
-					}
-				} else if (downloadUrlWithCredentials.contains("<username>")) {
-					final Credentials credentials = updateParent.acquireCredentials(LangResources.get("enterDownloadUsername"), true, false, firstRequest);
-					if (credentials == null) {
-						updateParent.showUpdateError(LangResources.get("canceledByUser"));
-						return false;
-					} else if (StringUtilities.isEmpty(credentials.getUsername())) {
-						updateParent.showUpdateError(LangResources.get("usernameRequired"));
-						return false;
-					} else {
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<username>", HttpUtilities.urlEncode(credentials.getUsername(), StandardCharsets.UTF_8));
-					}
-				} else if (downloadUrlWithCredentials.contains("<password>")) {
-					final Credentials credentials = updateParent.acquireCredentials(LangResources.get("enterDownloadPassword"), false, true, firstRequest);
-					if (credentials == null) {
-						updateParent.showUpdateError(LangResources.get("canceledByUser"));
-						return false;
-					} else if (StringUtilities.isEmpty(credentials.getPassword())) {
-						updateParent.showUpdateError(LangResources.get("passwordRequired"));
-						return false;
-					} else {
-						downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<password>", HttpUtilities.urlEncode(new String(credentials.getPassword()), StandardCharsets.UTF_8));
-					}
-				}
-
-				retryDownload = false;
+			// First request without credentials, they are only sent after the server answered with HTTP 401
+			String downloadUsername = null;
+			char[] downloadPassword = null;
+			boolean preconfiguredCredentialsUsed = false;
+			while (true) {
 				try {
 					deleteQuietly(downloadTempFile);
-					final boolean success = downloadUpdateFile(updateParent, downloadTempFile, downloadUrlWithCredentials, proxyConfiguration);
+					final boolean success = downloadUpdateFile(updateParent, downloadTempFile, downloadUrl, proxyConfiguration, downloadUsername, downloadPassword);
 					if (!success) {
 						// download stopped by user
 						updateParent.showUpdateError(LangResources.get("canceledByUser"));
 						return false;
 					}
+					break;
 				} catch (final Exception e) {
-					final UserError userError;
-					if (e instanceof UserError) {
-						userError = (UserError) e;
-					} else if (e instanceof ExecutionException && e.getCause() instanceof UserError) {
-						userError = (UserError) e.getCause();
-					} else {
+					final UserError userError = getUserError(e);
+					if (userError == null) {
 						updateParent.showUpdateError("Update error:\n" + e.getMessage());
 						return false;
-					}
-
-					updateParent.showUpdateError("Update error:\n" + userError.getMessage());
-					if (userError.getReason() == Reason.UnauthenticatedOrUnauthorized && (updateFileLocation.contains("<username>") || updateFileLocation.contains("<password>"))) {
-						// Ask for credentials again
-						retryDownload = true;
-					} else {
+					} else if (userError.getReason() != Reason.UnauthenticatedOrUnauthorized) {
+						updateParent.showUpdateError("Update error:\n" + userError.getMessage());
 						return false;
 					}
-				}
 
-				firstRequest = false;
+					// HTTP 401: the server requires credentials, or rejected the credentials sent
+					if (downloadUsername != null) {
+						updateParent.showUpdateError("Update error:\n" + userError.getMessage());
+					}
+
+					if (!preconfiguredCredentialsUsed && StringUtilities.isNotEmpty(username) && password != null && password.length > 0) {
+						// Preconfigured credentials are only tried once
+						preconfiguredCredentialsUsed = true;
+						downloadUsername = username;
+						downloadPassword = password;
+					} else {
+						// First request (no credentials rejected yet): the update parent may return remembered credentials (e.g. from its keystore)
+						final Credentials credentials = updateParent.acquireCredentials(LangResources.get("enterDownloadCredentials"), true, true, downloadUsername == null);
+						if (credentials == null) {
+							updateParent.showUpdateError(LangResources.get("canceledByUser"));
+							return false;
+						} else if (StringUtilities.isEmpty(credentials.getUsername()) || credentials.getPassword() == null || credentials.getPassword().length == 0) {
+							updateParent.showUpdateError(LangResources.get("usernameAndPasswordRequired"));
+							return false;
+						}
+						downloadUsername = credentials.getUsername();
+						downloadPassword = credentials.getPassword();
+					}
+				}
 			}
 		} else {
 			// "file://" URL or local file path
@@ -844,38 +813,29 @@ public class ApplicationUpdateUtilities {
 	private static boolean getNewNonInteractiveApplicationVersionFile(final String username, final char[] password, final String updateFileLocation, final ProxyConfiguration proxyConfiguration, final File downloadTempFile) throws Exception {
 		final String updateFileLocationLowerCase = updateFileLocation.toLowerCase(Locale.ROOT);
 		if (updateFileLocationLowerCase.startsWith("http://") || updateFileLocationLowerCase.startsWith("https://")) {
-			// Download file
-			String downloadUrlWithCredentials = updateFileLocation;
-
-			if (username != null) {
-				downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<username>", HttpUtilities.urlEncode(username, StandardCharsets.UTF_8));
-			}
-			if (password != null) {
-				downloadUrlWithCredentials = downloadUrlWithCredentials.replace("<password>", HttpUtilities.urlEncode(new String(password), StandardCharsets.UTF_8));
-			}
-
-			if (downloadUrlWithCredentials.contains("<username>") && downloadUrlWithCredentials.contains("<password>")) {
-				throw new Exception("Requiring username and password for update");
-			} else if (downloadUrlWithCredentials.contains("<username>")) {
-				throw new Exception("Requiring username for update");
-			} else if (downloadUrlWithCredentials.contains("<password>")) {
-				throw new Exception("Requiring password for update");
-			}
-
+			final String downloadUrl = removeCredentialParameters(updateFileLocation);
+			boolean success;
 			try {
+				// First request without credentials, they are only sent after the server answered with HTTP 401
 				deleteQuietly(downloadTempFile);
-				final boolean success = downloadUpdateFile(null, downloadTempFile, downloadUrlWithCredentials, proxyConfiguration);
-				if (!success) {
-					throw new Exception("Download failed");
-				}
-			} catch (final UserError e) {
-				throw new Exception("Update error while downloading new version:\n" + e.getMessage(), e);
+				success = downloadUpdateFile(null, downloadTempFile, downloadUrl, proxyConfiguration, null, null);
 			} catch (final Exception e) {
-				if (e instanceof ExecutionException && e.getCause() instanceof UserError) {
-					throw new Exception("Update error while downloading new version:\n" + e.getCause().getMessage(), e);
-				} else {
-					throw new Exception("Update error:\n" + e.getMessage(), e);
+				final UserError userError = getUserError(e);
+				if (userError == null || userError.getReason() != Reason.UnauthenticatedOrUnauthorized) {
+					throw createDownloadException(e);
+				} else if (StringUtilities.isEmpty(username) || password == null || password.length == 0) {
+					throw new Exception("Requiring username and password for update");
 				}
+
+				try {
+					deleteQuietly(downloadTempFile);
+					success = downloadUpdateFile(null, downloadTempFile, downloadUrl, proxyConfiguration, username, password);
+				} catch (final Exception credentialsException) {
+					throw createDownloadException(credentialsException);
+				}
+			}
+			if (!success) {
+				throw new Exception("Update error:\nDownload failed");
 			}
 		} else {
 			// "file://" URL or local file path
@@ -887,6 +847,66 @@ public class ApplicationUpdateUtilities {
 		}
 
 		return downloadTempFile.exists();
+	}
+
+	/**
+	 * Wraps an exception of a non-interactive download with a message for the caller.
+	 */
+	private static Exception createDownloadException(final Exception exception) {
+		final UserError userError = getUserError(exception);
+		if (userError != null) {
+			return new Exception("Update error while downloading new version:\n" + userError.getMessage(), exception);
+		} else {
+			return new Exception("Update error:\n" + exception.getMessage(), exception);
+		}
+	}
+
+	/**
+	 * Returns the UserError of an exception thrown by a download (directly or wrapped by the worker), null for other exceptions.
+	 */
+	private static UserError getUserError(final Exception exception) {
+		if (exception instanceof final UserError userError) {
+			return userError;
+		} else if (exception instanceof ExecutionException && exception.getCause() instanceof final UserError userError) {
+			return userError;
+		} else {
+			return null;
+		}
+	}
+
+	/**
+	 * Removes the query parameters "username" and "password" and all parameters containing the former placeholders
+	 * "&lt;username&gt;" or "&lt;password&gt;" from a download URL, credentials are never sent as part of the URL.
+	 *
+	 * @param url download URL
+	 * @return URL without credential parameters
+	 */
+	static String removeCredentialParameters(final String url) {
+		final int queryStart = url.indexOf('?');
+		if (queryStart < 0) {
+			return url;
+		}
+
+		final int fragmentStart = url.indexOf('#', queryStart);
+		final String query = fragmentStart < 0 ? url.substring(queryStart + 1) : url.substring(queryStart + 1, fragmentStart);
+		final String fragment = fragmentStart < 0 ? "" : url.substring(fragmentStart);
+
+		final List<String> keptParameters = new ArrayList<>();
+		for (final String parameter : query.split("&")) {
+			if (parameter.isEmpty()) {
+				continue;
+			}
+			final String name = parameter.contains("=") ? parameter.substring(0, parameter.indexOf('=')) : parameter;
+			// Also parameters with other names carrying the former placeholders (e.g. "user=<username>")
+			final boolean isCredentialParameter = "username".equalsIgnoreCase(name) || "password".equalsIgnoreCase(name)
+					|| parameter.contains("<username>") || parameter.contains("<password>");
+			if (!isCredentialParameter) {
+				keptParameters.add(parameter);
+			}
+		}
+
+		final String baseUrl = url.substring(0, queryStart);
+		return (keptParameters.isEmpty() ? baseUrl : baseUrl + "?" + String.join("&", keptParameters)) + fragment;
 	}
 
 	/**
@@ -1138,8 +1158,15 @@ public class ApplicationUpdateUtilities {
 		}
 	}
 
-	private static boolean downloadUpdateFile(final ApplicationUpdateParent updateParent, final File downloadTempFile, final String downloadUrl, final ProxyConfiguration proxyConfiguration) throws Exception {
+	/**
+	 * Downloads the update file. Without username a plain GET request is sent, otherwise a POST request with the
+	 * credentials in its body.
+	 */
+	private static boolean downloadUpdateFile(final ApplicationUpdateParent updateParent, final File downloadTempFile, final String downloadUrl, final ProxyConfiguration proxyConfiguration, final String username, final char[] password) throws Exception {
 		final FileDownloadWorker fileDownloadWorker = new FileDownloadWorker(createWorkerParentAdapter(updateParent), downloadUrl, downloadTempFile).withProxy(getProxy(proxyConfiguration, downloadUrl));
+		if (username != null) {
+			fileDownloadWorker.withPostCredentials(username, password);
+		}
 		return runWorker(updateParent, fileDownloadWorker);
 	}
 

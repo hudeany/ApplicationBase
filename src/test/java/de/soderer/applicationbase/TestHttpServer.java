@@ -5,11 +5,13 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -37,6 +39,36 @@ public class TestHttpServer implements AutoCloseable {
 	}
 
 	/**
+	 * Received request with method, URI and the form parameters of its body
+	 */
+	public static class Request {
+		final String method;
+		final URI uri;
+		final Map<String, String> formParameters;
+
+		Request(final String method, final URI uri, final Map<String, String> formParameters) {
+			this.method = method;
+			this.uri = uri;
+			this.formParameters = formParameters;
+		}
+
+		public String getMethod() {
+			return method;
+		}
+
+		public URI getUri() {
+			return uri;
+		}
+
+		/**
+		 * Parameters of an "application/x-www-form-urlencoded" body, empty for other requests
+		 */
+		public Map<String, String> getFormParameters() {
+			return formParameters;
+		}
+	}
+
+	/**
 	 * Creates the response for a request URI
 	 */
 	@FunctionalInterface
@@ -45,11 +77,19 @@ public class TestHttpServer implements AutoCloseable {
 	}
 
 	/**
+	 * Creates the response for a request, with access to its method and body
+	 */
+	@FunctionalInterface
+	public interface RequestHandler {
+		Response handle(Request request);
+	}
+
+	/**
 	 * Collects the responses of the server before it is started. Not closeable itself, so fluent configuration
 	 * causes no resource leak warnings; only the server returned by {@link #start()} must be closed.
 	 */
 	public static class Builder {
-		private final Map<String, Handler> handlers = new LinkedHashMap<>();
+		private final Map<String, RequestHandler> handlers = new LinkedHashMap<>();
 
 		/**
 		 * Serves a fixed response for a path.
@@ -69,6 +109,13 @@ public class TestHttpServer implements AutoCloseable {
 		 * Serves dynamic responses for a path.
 		 */
 		public Builder withHandler(final String path, final Handler handler) {
+			return withRequestHandler(path, request -> handler.handle(request.getUri()));
+		}
+
+		/**
+		 * Serves dynamic responses for a path, depending on the method and body of the request.
+		 */
+		public Builder withRequestHandler(final String path, final RequestHandler handler) {
 			handlers.put(path, handler);
 			return this;
 		}
@@ -82,7 +129,7 @@ public class TestHttpServer implements AutoCloseable {
 	}
 
 	private final HttpServer httpServer;
-	private final List<URI> requestUris = Collections.synchronizedList(new ArrayList<>());
+	private final List<Request> requests = Collections.synchronizedList(new ArrayList<>());
 
 	/**
 	 * Creates a builder for a new server.
@@ -91,19 +138,20 @@ public class TestHttpServer implements AutoCloseable {
 		return new Builder();
 	}
 
-	private TestHttpServer(final Map<String, Handler> handlers) throws IOException {
+	private TestHttpServer(final Map<String, RequestHandler> handlers) throws IOException {
 		httpServer = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-		for (final Map.Entry<String, Handler> entry : handlers.entrySet()) {
-			final Handler handler = entry.getValue();
+		for (final Map.Entry<String, RequestHandler> entry : handlers.entrySet()) {
+			final RequestHandler handler = entry.getValue();
 			httpServer.createContext(entry.getKey(), exchange -> handle(exchange, handler));
 		}
 		httpServer.start();
 	}
 
-	private void handle(final HttpExchange exchange, final Handler handler) throws IOException {
+	private void handle(final HttpExchange exchange, final RequestHandler handler) throws IOException {
 		try {
-			requestUris.add(exchange.getRequestURI());
-			final Response response = handler.handle(exchange.getRequestURI());
+			final Request request = new Request(exchange.getRequestMethod(), exchange.getRequestURI(), readFormParameters(exchange));
+			requests.add(request);
+			final Response response = handler.handle(request);
 			if ("HEAD".equals(exchange.getRequestMethod())) {
 				exchange.sendResponseHeaders(response.statusCode, -1);
 			} else {
@@ -119,6 +167,21 @@ public class TestHttpServer implements AutoCloseable {
 		}
 	}
 
+	private static Map<String, String> readFormParameters(final HttpExchange exchange) throws IOException {
+		final Map<String, String> formParameters = new LinkedHashMap<>();
+		final String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+		final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+		if (contentType != null && contentType.toLowerCase(Locale.ROOT).startsWith("application/x-www-form-urlencoded") && !body.isEmpty()) {
+			for (final String parameter : body.split("&")) {
+				final int separatorIndex = parameter.indexOf('=');
+				final String name = separatorIndex < 0 ? parameter : parameter.substring(0, separatorIndex);
+				final String value = separatorIndex < 0 ? "" : parameter.substring(separatorIndex + 1);
+				formParameters.put(URLDecoder.decode(name, StandardCharsets.UTF_8), URLDecoder.decode(value, StandardCharsets.UTF_8));
+			}
+		}
+		return formParameters;
+	}
+
 	/**
 	 * Base URL like "http://127.0.0.1:12345"
 	 */
@@ -130,8 +193,19 @@ public class TestHttpServer implements AutoCloseable {
 	 * URIs of all requests received so far
 	 */
 	public List<URI> getRequestUris() {
-		synchronized (requestUris) {
-			return new ArrayList<>(requestUris);
+		final List<URI> requestUris = new ArrayList<>();
+		for (final Request request : getRequests()) {
+			requestUris.add(request.getUri());
+		}
+		return requestUris;
+	}
+
+	/**
+	 * All requests received so far
+	 */
+	public List<Request> getRequests() {
+		synchronized (requests) {
+			return new ArrayList<>(requests);
 		}
 	}
 

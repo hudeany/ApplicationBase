@@ -3,6 +3,7 @@ package de.soderer.applicationbase;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,6 +12,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 
 import org.junit.jupiter.api.AfterEach;
@@ -37,6 +39,12 @@ public class ApplicationUpdateUtilitiesDownloadTest {
 
 	private static final byte[] UPDATE_FILE_CONTENT = "Update file content".getBytes(StandardCharsets.UTF_8);
 
+	/** Password with characters that must be form url encoded */
+	private static final String PASSWORD = "s3cr&t +%=ü";
+
+	/** Former download location format with credentials in the URL, the parameters are removed before the download */
+	private static final String LEGACY_PROTECTED_LOCATION = "/protected.jar?user=<username>&pw=<password>&username=<username>&password=<password>";
+
 	private File tempDirectory;
 	private File downloadTempFile;
 	private TestHttpServer server;
@@ -49,8 +57,11 @@ public class ApplicationUpdateUtilitiesDownloadTest {
 				.withResponse("/TestApp.jar", 200, UPDATE_FILE_CONTENT)
 				.withResponse("/unauthorized.jar", 401, "Unauthorized")
 				.withResponse("/missing.jar", 404, "Not found")
-				.withHandler("/protected.jar", requestUri -> {
-					if ("user=alice&pw=secret".equals(requestUri.getQuery())) {
+				.withRequestHandler("/protected.jar", request -> {
+					// Like download.php on soderer.de: credentials only via POST body
+					if ("POST".equals(request.getMethod())
+							&& "alice".equals(request.getFormParameters().get("username"))
+							&& PASSWORD.equals(request.getFormParameters().get("password"))) {
 						return new TestHttpServer.Response(200, UPDATE_FILE_CONTENT);
 					} else {
 						return new TestHttpServer.Response(401, "Unauthorized");
@@ -106,49 +117,85 @@ public class ApplicationUpdateUtilitiesDownloadTest {
 		assertTrue(updateParent.errors.isEmpty(), updateParent.getErrorsText());
 	}
 
+	/**
+	 * Checks that the credentials were never sent in a URL and only after a first request without credentials
+	 */
+	private void assertCredentialsOnlyInPostBody() {
+		final List<TestHttpServer.Request> requests = server.getRequests();
+		assertEquals("GET", requests.get(0).getMethod());
+		assertTrue(requests.get(0).getFormParameters().isEmpty());
+		for (final TestHttpServer.Request request : requests) {
+			final String query = request.getUri().getRawQuery();
+			assertNull(query, "Credentials or placeholders in URL: " + request.getUri());
+		}
+	}
+
 	@Test
 	public void testInteractiveDownloadWithGivenCredentials() throws Exception {
 		final TestUpdateParent updateParent = new TestUpdateParent();
-		assertTrue(getNewApplicationVersionFile(updateParent, "alice", "secret".toCharArray(), server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+		assertTrue(getNewApplicationVersionFile(updateParent, "alice", PASSWORD.toCharArray(), server.getBaseUrl() + "/protected.jar"));
 		assertDownloaded();
 		assertTrue(updateParent.credentialRequests.isEmpty());
+		assertTrue(updateParent.errors.isEmpty(), updateParent.getErrorsText());
+		assertEquals(2, server.getRequests().size());
+		assertEquals("POST", server.getRequests().get(1).getMethod());
+		assertCredentialsOnlyInPostBody();
+	}
+
+	@Test
+	public void testInteractiveDownloadWithGivenCredentialsAndLegacyPlaceholders() throws Exception {
+		final TestUpdateParent updateParent = new TestUpdateParent();
+		assertTrue(getNewApplicationVersionFile(updateParent, "alice", PASSWORD.toCharArray(), server.getBaseUrl() + LEGACY_PROTECTED_LOCATION));
+		assertDownloaded();
+		assertTrue(updateParent.credentialRequests.isEmpty());
+		assertCredentialsOnlyInPostBody();
+	}
+
+	@Test
+	public void testInteractiveDownloadWithoutAuthenticationSendsNoCredentials() throws Exception {
+		final TestUpdateParent updateParent = new TestUpdateParent();
+		// Given credentials are only sent, if the server requires them
+		assertTrue(getNewApplicationVersionFile(updateParent, "alice", PASSWORD.toCharArray(), server.getBaseUrl() + "/TestApp.jar"));
+		assertDownloaded();
+		assertEquals(1, server.getRequests().size());
+		assertEquals("GET", server.getRequests().get(0).getMethod());
+		assertTrue(server.getRequests().get(0).getFormParameters().isEmpty());
 	}
 
 	@Test
 	public void testInteractiveDownloadAsksForUsernameAndPassword() throws Exception {
 		final TestUpdateParent updateParent = new TestUpdateParent();
-		updateParent.credentialsAnswers.add(new Credentials("alice", "secret".toCharArray()));
-		assertTrue(getNewApplicationVersionFile(updateParent, null, null, server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+		updateParent.credentialsAnswers.add(new Credentials("alice", PASSWORD.toCharArray()));
+		assertTrue(getNewApplicationVersionFile(updateParent, null, null, server.getBaseUrl() + "/protected.jar"));
 		assertDownloaded();
 		assertEquals(1, updateParent.credentialRequests.size());
 		assertArrayEquals(new boolean[] { true, true, true }, updateParent.credentialRequests.get(0));
 		assertEquals(LangResources.get("enterDownloadCredentials"), updateParent.credentialTexts.get(0));
+		assertCredentialsOnlyInPostBody();
 	}
 
 	@Test
-	public void testInteractiveDownloadAsksForUsernameOnly() throws Exception {
-		final TestUpdateParent updateParent = new TestUpdateParent();
-		updateParent.credentialsAnswers.add(new Credentials("alice"));
-		assertTrue(getNewApplicationVersionFile(updateParent, null, "secret".toCharArray(), server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+	public void testInteractiveDownloadAsksForCredentialsIfPreconfiguredAreIncomplete() throws Exception {
+		// Only a username or only a password is not sent, the user is asked for both
+		final TestUpdateParent usernameOnlyParent = new TestUpdateParent();
+		usernameOnlyParent.credentialsAnswers.add(new Credentials("alice", PASSWORD.toCharArray()));
+		assertTrue(getNewApplicationVersionFile(usernameOnlyParent, "alice", null, server.getBaseUrl() + "/protected.jar"));
 		assertDownloaded();
-		assertArrayEquals(new boolean[] { true, false, true }, updateParent.credentialRequests.get(0));
-	}
+		assertArrayEquals(new boolean[] { true, true, true }, usernameOnlyParent.credentialRequests.get(0));
 
-	@Test
-	public void testInteractiveDownloadAsksForPasswordOnly() throws Exception {
-		final TestUpdateParent updateParent = new TestUpdateParent();
-		updateParent.credentialsAnswers.add(new Credentials("secret".toCharArray()));
-		assertTrue(getNewApplicationVersionFile(updateParent, "alice", null, server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+		Files.delete(downloadTempFile.toPath());
+		final TestUpdateParent passwordOnlyParent = new TestUpdateParent();
+		passwordOnlyParent.credentialsAnswers.add(new Credentials("alice", PASSWORD.toCharArray()));
+		assertTrue(getNewApplicationVersionFile(passwordOnlyParent, null, PASSWORD.toCharArray(), server.getBaseUrl() + "/protected.jar"));
 		assertDownloaded();
-		assertArrayEquals(new boolean[] { false, true, true }, updateParent.credentialRequests.get(0));
+		assertArrayEquals(new boolean[] { true, true, true }, passwordOnlyParent.credentialRequests.get(0));
 	}
 
 	@Test
 	public void testInteractiveDownloadCredentialsCanceled() throws Exception {
 		final String[] locations = new String[] {
-				server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>",
-				server.getBaseUrl() + "/protected.jar?user=<username>",
-				server.getBaseUrl() + "/protected.jar?pw=<password>" };
+				server.getBaseUrl() + "/protected.jar",
+				server.getBaseUrl() + LEGACY_PROTECTED_LOCATION };
 		for (final String location : locations) {
 			final TestUpdateParent updateParent = new TestUpdateParent();
 			assertFalse(getNewApplicationVersionFile(updateParent, null, null, location));
@@ -160,52 +207,53 @@ public class ApplicationUpdateUtilitiesDownloadTest {
 
 	@Test
 	public void testInteractiveDownloadEmptyCredentials() throws Exception {
-		final TestUpdateParent bothParent = new TestUpdateParent();
-		bothParent.credentialsAnswers.add(new Credentials("alice", new char[0]));
-		assertFalse(getNewApplicationVersionFile(bothParent, null, null, server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
-		assertEquals(LangResources.get("usernameAndPasswordRequired"), bothParent.errors.get(0));
+		final TestUpdateParent emptyPasswordParent = new TestUpdateParent();
+		emptyPasswordParent.credentialsAnswers.add(new Credentials("alice", new char[0]));
+		assertFalse(getNewApplicationVersionFile(emptyPasswordParent, null, null, server.getBaseUrl() + "/protected.jar"));
+		assertEquals(LangResources.get("usernameAndPasswordRequired"), emptyPasswordParent.errors.get(0));
 
-		final TestUpdateParent usernameParent = new TestUpdateParent();
-		usernameParent.credentialsAnswers.add(new Credentials(""));
-		assertFalse(getNewApplicationVersionFile(usernameParent, null, null, server.getBaseUrl() + "/protected.jar?user=<username>"));
-		assertEquals(LangResources.get("usernameRequired"), usernameParent.errors.get(0));
-
-		final TestUpdateParent passwordParent = new TestUpdateParent();
-		passwordParent.credentialsAnswers.add(new Credentials(new char[0]));
-		assertFalse(getNewApplicationVersionFile(passwordParent, null, null, server.getBaseUrl() + "/protected.jar?pw=<password>"));
-		assertEquals(LangResources.get("passwordRequired"), passwordParent.errors.get(0));
+		final TestUpdateParent emptyUsernameParent = new TestUpdateParent();
+		emptyUsernameParent.credentialsAnswers.add(new Credentials("", PASSWORD.toCharArray()));
+		assertFalse(getNewApplicationVersionFile(emptyUsernameParent, null, null, server.getBaseUrl() + "/protected.jar"));
+		assertEquals(LangResources.get("usernameAndPasswordRequired"), emptyUsernameParent.errors.get(0));
 	}
 
 	@Test
 	public void testInteractiveDownloadRetriesAfterWrongCredentials() throws Exception {
 		final TestUpdateParent updateParent = new TestUpdateParent();
-		updateParent.credentialsAnswers.add(new Credentials("alice", "secret".toCharArray()));
+		updateParent.credentialsAnswers.add(new Credentials("alice", PASSWORD.toCharArray()));
 		// The preconfigured credentials are wrong, so the user is asked for other credentials
-		assertTrue(getNewApplicationVersionFile(updateParent, "bob", "wrong".toCharArray(), server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+		assertTrue(getNewApplicationVersionFile(updateParent, "bob", "wrong".toCharArray(), server.getBaseUrl() + "/protected.jar"));
 		assertDownloaded();
 		assertEquals(1, updateParent.errors.size());
 		assertTrue(updateParent.errors.get(0).startsWith("Update error:"), updateParent.getErrorsText());
 		assertEquals(1, updateParent.credentialRequests.size());
 		// Not the first request anymore
 		assertArrayEquals(new boolean[] { true, true, false }, updateParent.credentialRequests.get(0));
+		assertCredentialsOnlyInPostBody();
 	}
 
 	@Test
 	public void testInteractiveDownloadRetryCanceled() throws Exception {
 		final TestUpdateParent updateParent = new TestUpdateParent();
 		updateParent.credentialsAnswers.add(new Credentials("bob", "wrong".toCharArray()));
-		assertFalse(getNewApplicationVersionFile(updateParent, null, null, server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>"));
+		assertFalse(getNewApplicationVersionFile(updateParent, null, null, server.getBaseUrl() + "/protected.jar"));
 		assertEquals(2, updateParent.credentialRequests.size());
+		assertArrayEquals(new boolean[] { true, true, true }, updateParent.credentialRequests.get(0));
+		assertArrayEquals(new boolean[] { true, true, false }, updateParent.credentialRequests.get(1));
 		assertEquals(2, updateParent.errors.size());
 		assertEquals(LangResources.get("canceledByUser"), updateParent.errors.get(1));
+		assertFalse(downloadTempFile.exists());
 	}
 
 	@Test
-	public void testInteractiveDownloadUnauthorizedWithoutPlaceholders() throws Exception {
+	public void testInteractiveDownloadUnauthorizedAsksForCredentials() throws Exception {
+		// The server decides by HTTP 401, whether credentials are needed, placeholders in the URL are not required
 		final TestUpdateParent updateParent = new TestUpdateParent();
 		assertFalse(getNewApplicationVersionFile(updateParent, null, null, server.getBaseUrl() + "/unauthorized.jar"));
+		assertEquals(1, updateParent.credentialRequests.size());
 		assertEquals(1, updateParent.errors.size());
-		assertTrue(updateParent.credentialRequests.isEmpty());
+		assertEquals(LangResources.get("canceledByUser"), updateParent.errors.get(0));
 	}
 
 	@Test
@@ -278,23 +326,61 @@ public class ApplicationUpdateUtilitiesDownloadTest {
 
 	@Test
 	public void testNonInteractiveDownloadWithCredentials() throws Exception {
-		assertTrue(getNewNonInteractiveApplicationVersionFile("alice", "secret".toCharArray(), server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>", null));
+		assertTrue(getNewNonInteractiveApplicationVersionFile("alice", PASSWORD.toCharArray(), server.getBaseUrl() + "/protected.jar", null));
 		assertDownloaded();
+		assertEquals(2, server.getRequests().size());
+		assertCredentialsOnlyInPostBody();
+	}
+
+	@Test
+	public void testNonInteractiveDownloadWithCredentialsAndLegacyPlaceholders() throws Exception {
+		assertTrue(getNewNonInteractiveApplicationVersionFile("alice", PASSWORD.toCharArray(), server.getBaseUrl() + LEGACY_PROTECTED_LOCATION, null));
+		assertDownloaded();
+		assertCredentialsOnlyInPostBody();
+	}
+
+	@Test
+	public void testNonInteractiveDownloadWithoutAuthenticationSendsNoCredentials() throws Exception {
+		assertTrue(getNewNonInteractiveApplicationVersionFile("alice", PASSWORD.toCharArray(), server.getBaseUrl() + "/TestApp.jar", null));
+		assertDownloaded();
+		assertEquals(1, server.getRequests().size());
+		assertEquals("GET", server.getRequests().get(0).getMethod());
 	}
 
 	@Test
 	public void testNonInteractiveDownloadMissingCredentials() {
-		final String location = server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>";
+		final String location = server.getBaseUrl() + "/protected.jar";
 		assertEquals("Requiring username and password for update", assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile(null, null, location, null)).getMessage());
-		assertEquals("Requiring username for update", assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile(null, "pw".toCharArray(), location, null)).getMessage());
-		assertEquals("Requiring password for update", assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile("alice", null, location, null)).getMessage());
+		assertEquals("Requiring username and password for update", assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile(null, "pw".toCharArray(), location, null)).getMessage());
+		assertEquals("Requiring username and password for update", assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile("alice", null, location, null)).getMessage());
+		// Only the request without credentials was sent each time
+		assertEquals(3, server.getRequests().size());
+		assertCredentialsOnlyInPostBody();
+		assertFalse(downloadTempFile.exists());
 	}
 
 	@Test
 	public void testNonInteractiveDownloadUnauthorized() {
-		final Exception exception = assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile("bob", "wrong".toCharArray(), server.getBaseUrl() + "/protected.jar?user=<username>&pw=<password>", null));
+		final Exception exception = assertThrows(Exception.class, () -> getNewNonInteractiveApplicationVersionFile("bob", "wrong".toCharArray(), server.getBaseUrl() + "/protected.jar", null));
 		assertTrue(exception.getMessage().startsWith("Update error while downloading new version:"), exception.getMessage());
 		assertFalse(downloadTempFile.exists());
+		// No retry with the same wrong credentials
+		assertEquals(2, server.getRequests().size());
+	}
+
+	// ===== Removal of credential parameters =====
+
+	@Test
+	public void testRemoveCredentialParameters() {
+		assertEquals("https://soderer.de/index.php?download=App.jar", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/index.php?download=App.jar&username=<username>&password=<password>"));
+		assertEquals("https://soderer.de/index.php?download=App.jar", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/index.php?username=alice&download=App.jar&PASSWORD=secret"));
+		assertEquals("https://soderer.de/index.php", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/index.php?username=alice&password"));
+		assertEquals("https://soderer.de/App.jar", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/App.jar"));
+		assertEquals("https://soderer.de/x?a=1&b=2#top", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/x?a=1&password=x&b=2#top"));
+		// Former placeholders with other parameter names
+		assertEquals("https://soderer.de/x?download=App.jar", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/x?user=<username>&download=App.jar&pw=<password>"));
+		// Parameters only starting with "username" or "password" are kept
+		assertEquals("https://soderer.de/x?usernameHint=1&passwords=2", ApplicationUpdateUtilities.removeCredentialParameters("https://soderer.de/x?usernameHint=1&passwords=2"));
 	}
 
 	@Test
