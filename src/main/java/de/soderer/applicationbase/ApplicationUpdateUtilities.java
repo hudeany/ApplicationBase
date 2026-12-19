@@ -438,8 +438,10 @@ public class ApplicationUpdateUtilities {
 			Runtime.getRuntime().exit(0);
 		} catch (final Exception e) {
 			System.err.println("Update error while updating to new version:\n" + e.getMessage());
-			e.printStackTrace();
-			return;
+			if (DEBUGGING_RESTARTER) {
+				// The message is enough for the user, the stack trace is only needed for debugging
+				e.printStackTrace();
+			}
 		}
 	}
 
@@ -489,7 +491,10 @@ public class ApplicationUpdateUtilities {
 				// Without updateParent showUpdateError() itself writes to System.err, the message must not appear twice
 				System.err.println("Update error while updating to new version:\n" + e.getMessage());
 			}
-			e.printStackTrace();
+			if (DEBUGGING_UPDATER) {
+				// The message is shown to the user anyway, the stack trace is only needed for debugging
+				e.printStackTrace();
+			}
 
 			showUpdateError(updateParent, "Update error while updating to new version:\n" + e.getMessage());
 			return false;

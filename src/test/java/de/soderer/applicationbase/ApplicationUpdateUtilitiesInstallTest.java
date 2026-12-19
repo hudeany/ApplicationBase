@@ -61,8 +61,8 @@ public class ApplicationUpdateUtilitiesInstallTest {
 	@BeforeEach
 	public void setUp() throws Exception {
 		tempDirectory = TestHelper.createTempDirectory("ApplicationUpdateUtilitiesInstallTest").getCanonicalFile();
-		applicationJar = TestHelper.createJar(new File(tempDirectory, APPLICATION_NAME + ".jar"), true, Map.of("version.txt", "1.0.0"));
-		updateJar = TestHelper.createJar(new File(tempDirectory, "update.jar"), true, Map.of("version.txt", "2.0.0"));
+		applicationJar = TestHelper.createJar(new File(tempDirectory, APPLICATION_NAME + ".jar"), true, Map.of("application_version.txt", "1.0.0"));
+		updateJar = TestHelper.createJar(new File(tempDirectory, "update.jar"), true, Map.of("application_version.txt", "2.0.0"));
 		originalRunningJarProperty = System.getProperty(SystemUtilities.SYSTEM_PARAMETER_NAME_CURRENT_RUNNING_JAR);
 		System.clearProperty(SystemUtilities.SYSTEM_PARAMETER_NAME_CURRENT_RUNNING_JAR);
 	}
@@ -234,7 +234,7 @@ public class ApplicationUpdateUtilitiesInstallTest {
 		assertEquals(0, updateParent.doneCount);
 		// The rejected download is removed and the application jar is unchanged
 		assertFalse(getDownloadTempFile().exists());
-		assertEquals("1.0.0", readJarEntry(applicationJar, "version.txt"));
+		assertEquals("1.0.0", readJarEntry(applicationJar, "application_version.txt"));
 	}
 
 	@Test
